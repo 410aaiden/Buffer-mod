@@ -1,0 +1,246 @@
+name: Buffer
+on:
+  workflow_dispatch:
+  push:
+    paths: [.github/workflows/buffer.yml]
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Write the mod files
+        run: |
+          mkdir -p src
+          cat > mod.json <<'JSON'
+          {"geode":"6.0.0","gd":{"ios":"2.2091"},"id":"you.practicebuffer","name":"Practice Buffer","version":"v1.0.0","developer":"You","description":"Input buffer. Assisted runs are not saved."}
+          JSON
+          echo "Input buffer. Assisted runs are not saved. Open it from the pause menu." > about.md
+          cat > CMakeLists.txt <<'CMAKE'
+          cmake_minimum_required(VERSION 3.21)
+          set(CMAKE_CXX_STANDARD 23)
+          set(CMAKE_OSX_ARCHITECTURES "arm64")
+          project(PracticeBuffer VERSION 1.0.0)
+          add_library(${PROJECT_NAME} SHARED src/main.cpp)
+          add_subdirectory($ENV{GEODE_SDK} ${CMAKE_CURRENT_BINARY_DIR}/geode)
+          setup_geode_mod(${PROJECT_NAME})
+          CMAKE
+          cat > src/main.cpp <<'CPP'
+          #include <Geode/Geode.hpp>
+          #include <Geode/modify/GJBaseGameLayer.hpp>
+          #include <Geode/modify/PlayLayer.hpp>
+          #include <Geode/modify/PauseLayer.hpp>
+          using namespace geode::prelude;
+          
+          // Input buffer (assisted attempts are never saved): if a jump click kills you, rewind and retry it a tick later.
+          struct Ev { int at; bool down; int button; bool p1; };
+          static std::vector<Ev> waiting, record;
+          static size_t nextEv = 0;
+          static Ref<CheckpointObject> snap;
+          static int startTick = 0, delayTicks = 0, saves = 0;
+          static bool wantRewind = false, rewinding = false, applying = false;
+          static bool assisted = false, wasTest = false;
+          constexpr int kWatch = 120; // ticks a click must survive
+          
+          static bool isOn() { return Mod::get()->getSavedValue<bool>("on", true); }
+          static int maxDelay() { return Mod::get()->getSavedValue<int>("max", 4); }
+          static bool active(PlayLayer* pl) { return pl && isOn(); }
+          
+          static void forget() { record.clear(); nextEv = 0; snap = nullptr; delayTicks = 0; wantRewind = false; }
+          
+          static void apply(PlayLayer* pl, Ev const& e) {
+              applying = true;
+              pl->handleButton(e.down, e.button, e.p1);
+              applying = false;
+          }
+          
+          static void updateHud(PlayLayer* pl) {
+              if (!pl || !pl->m_uiLayer) return;
+              auto label = static_cast<CCLabelBMFont*>(pl->m_uiLayer->getChildByID("hud"_spr));
+              if (!label) {
+                  label = CCLabelBMFont::create("", "bigFont.fnt");
+                  label->setID("hud"_spr);
+                  label->setScale(.35f);
+                  label->setOpacity(180);
+                  label->setAnchorPoint({0.f, 1.f});
+                  label->setPosition({40.f, CCDirector::get()->getWinSize().height - 20.f});
+                  pl->m_uiLayer->addChild(label, 1000);
+              }
+              label->setVisible(assisted || active(pl));
+              label->setString(fmt::format("ASSISTED, NOT SAVED  {}t  saves {}", maxDelay(), saves).c_str());
+          }
+          
+          class $modify(GJBaseGameLayer) {
+              void handleButton(bool down, int button, bool p1) {
+                  auto pl = PlayLayer::get();
+                  if (static_cast<GJBaseGameLayer*>(pl) == this && !applying && !rewinding && active(pl)) {
+                      waiting.push_back({0, down, button, p1});
+                      return;
+                  }
+                  GJBaseGameLayer::handleButton(down, button, p1);
+              }
+          
+              void processCommands(float dt, bool isHalfTick, bool isLastTick) {
+                  auto pl = PlayLayer::get();
+                  if (static_cast<GJBaseGameLayer*>(pl) == this) {
+                      // Test mode stops progress and completions from being saved. It stays on
+                      // for the whole attempt, even if the buffer is switched off partway.
+                      if (isOn() && !assisted) { wasTest = pl->m_isTestMode; assisted = true; updateHud(pl); }
+                      if (assisted) pl->m_isTestMode = true;
+                  }
+                  if (static_cast<GJBaseGameLayer*>(pl) == this && !wantRewind && active(pl)) {
+                      int t = static_cast<int>(m_gameState.m_currentProgress);
+                      if (snap && nextEv >= record.size() && t - startTick > kWatch + delayTicks) {
+                          if (delayTicks) saves++;
+                          forget();
+                          updateHud(pl);
+                      }
+                      for (auto e : waiting) {
+                          if (e.down && e.button == 1 && nextEv >= record.size()) {
+                              if (delayTicks) saves++;
+                              forget();
+                              snap = pl->createCheckpoint();
+                              startTick = t;
+                              updateHud(pl);
+                          }
+                          if (snap) { e.at = t - startTick; record.push_back(e); }
+                          else apply(pl, e);
+                      }
+                      waiting.clear();
+                      while (snap && nextEv < record.size() && t - startTick >= record[nextEv].at + delayTicks)
+                          apply(pl, record[nextEv++]);
+                  }
+                  GJBaseGameLayer::processCommands(dt, isHalfTick, isLastTick);
+              }
+          
+              void update(float dt) {
+                  GJBaseGameLayer::update(dt);
+                  auto pl = PlayLayer::get();
+                  if (static_cast<GJBaseGameLayer*>(pl) != this || !wantRewind || !snap) return;
+                  wantRewind = false;
+                  delayTicks++;
+                  nextEv = 0;
+                  rewinding = true;
+                  bool practice = pl->m_isPracticeMode;
+                  pl->m_isPracticeMode = true; // lets resetLevel load our snapshot
+                  pl->m_checkpointArray->addObject(snap);
+                  pl->resetLevel();
+                  pl->m_checkpointArray->removeLastObject();
+                  pl->m_isPracticeMode = practice;
+                  pl->m_isTestMode = true;
+                  rewinding = false;
+                  startTick = static_cast<int>(m_gameState.m_currentProgress);
+              }
+          };
+          
+          class $modify(PlayLayer) {
+              bool init(GJGameLevel* level, bool useReplay, bool dontCreateObjects) {
+                  forget(); waiting.clear(); saves = 0; assisted = false;
+                  return PlayLayer::init(level, useReplay, dontCreateObjects);
+              }
+              void resetLevel() {
+                  if (!rewinding) { forget(); waiting.clear(); }
+                  PlayLayer::resetLevel();
+                  if (!rewinding && assisted) { assisted = false; m_isTestMode = wasTest; }
+                  updateHud(this);
+              }
+              void destroyPlayer(PlayerObject* player, GameObject* object) {
+                  if (object != m_anticheatSpike && active(this)) {
+                      if (wantRewind) return;
+                      int t = static_cast<int>(m_gameState.m_currentProgress);
+                      if (snap && delayTicks < maxDelay() && t - startTick <= kWatch + delayTicks) {
+                          wantRewind = true;
+                          return;
+                      }
+                      forget();
+                  }
+                  PlayLayer::destroyPlayer(player, object);
+              }
+              void onQuit() {
+                  forget(); waiting.clear();
+                  PlayLayer::onQuit();
+              }
+          };
+          
+          class BufferPopup : public geode::Popup {
+              CCLabelBMFont* m_value = nullptr;
+          
+              void text(char const* str, float x, float y, float scale) {
+                  auto l = CCLabelBMFont::create(str, "bigFont.fnt");
+                  l->setScale(scale);
+                  l->setPosition({x, y});
+                  m_mainLayer->addChild(l);
+              }
+              void refresh() {
+                  m_value->setString(fmt::format("{} ticks ({:.0f} ms)", maxDelay(), maxDelay() * 1000.0 / 240).c_str());
+                  updateHud(PlayLayer::get());
+              }
+              void change(int by) {
+                  Mod::get()->setSavedValue<int>("max", std::clamp(maxDelay() + by, 1, 24));
+                  refresh();
+              }
+              void onLess(CCObject*) { change(-1); }
+              void onMore(CCObject*) { change(1); }
+              void onToggle(CCObject* sender) {
+                  // isToggled() still holds the old state here
+                  bool on = !static_cast<CCMenuItemToggler*>(sender)->isToggled();
+                  Mod::get()->setSavedValue<bool>("on", on);
+                  forget(); waiting.clear();
+                  updateHud(PlayLayer::get());
+              }
+              bool setupUI() {
+                  if (!Popup::init(280.f, 180.f)) return false;
+                  this->setTitle("Input Buffer");
+                  auto menu = CCMenu::create();
+                  menu->setPosition({0.f, 0.f});
+                  m_mainLayer->addChild(menu);
+          
+                  text("Enabled", 110.f, 128.f, .5f);
+                  auto toggle = CCMenuItemToggler::createWithStandardSprites(this, menu_selector(BufferPopup::onToggle), .8f);
+                  toggle->toggle(isOn());
+                  toggle->setPosition({190.f, 128.f});
+                  menu->addChild(toggle);
+          
+                  text("Max delay", 140.f, 96.f, .45f);
+                  auto arrow = [&](char const* s, float x, SEL_MenuHandler cb) {
+                      auto b = CCMenuItemSpriteExtra::create(ButtonSprite::create(s), this, cb);
+                      b->setPosition({x, 66.f});
+                      menu->addChild(b);
+                  };
+                  arrow("-", 45.f, menu_selector(BufferPopup::onLess));
+                  arrow("+", 235.f, menu_selector(BufferPopup::onMore));
+                  m_value = CCLabelBMFont::create("", "bigFont.fnt");
+                  m_value->setScale(.4f);
+                  m_value->setPosition({140.f, 66.f});
+                  m_mainLayer->addChild(m_value);
+                  text("Assisted runs are never saved", 140.f, 24.f, .35f);
+                  refresh();
+                  return true;
+              }
+          public:
+              static BufferPopup* create() {
+                  auto p = new BufferPopup();
+                  if (p->setupUI()) { p->autorelease(); return p; }
+                  delete p;
+                  return nullptr;
+              }
+          };
+          
+          class $modify(BufferPause, PauseLayer) {
+              void customSetup() {
+                  PauseLayer::customSetup();
+                  auto win = CCDirector::get()->getWinSize();
+                  auto menu = CCMenu::create();
+                  menu->setPosition({0.f, 0.f});
+                  auto sprite = ButtonSprite::create("Buffer");
+                  sprite->setScale(.6f);
+                  auto button = CCMenuItemSpriteExtra::create(sprite, this, menu_selector(BufferPause::onBuffer));
+                  button->setPosition({win.width - 75.f, win.height - 25.f});
+                  menu->addChild(button);
+                  this->addChild(menu, 10);
+              }
+              void onBuffer(CCObject*) { BufferPopup::create()->show(); }
+          };
+          CPP
+      - uses: geode-sdk/build-geode-mod@main
+        with:
+          target: iOS
